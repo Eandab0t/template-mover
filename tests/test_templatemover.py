@@ -307,6 +307,92 @@ class ApplyPlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Broken", err.getvalue())
 
 
+class ApplyOverwriteAndReuseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_new_role_overwrites_resolve_before_guild_cache_updates(self):
+        # discord.py's create_role does not add the role to target.roles; the
+        # cache is only updated when the gateway event arrives. Overwrites that
+        # use the new role must still resolve.
+        everyone = fake_everyone(100)
+        target = FakeObj(id=2, name="Target Guild", roles=[everyone],
+                         default_role=everyone, categories=[])
+        created_role = FakeObj(id=500, name="Mods")
+        calls = []
+
+        async def create_role(**kwargs):
+            return created_role  # not added to target.roles
+
+        async def create_category(**kwargs):
+            calls.append(kwargs)
+            return FakeObj(id=600, name=kwargs["name"])
+
+        target.create_role = create_role
+        target.create_category = create_category
+        plan = [
+            {"action": "role", "name": "Mods", "color": None, "hoist": False,
+             "mentionable": False, "permissions": 0, "permission_names": []},
+            {"action": "category", "name": "Lounge",
+             "overwrites": [{"role": "Mods", "allow": ["manage_messages"], "deny": []}]},
+        ]
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            _, errors = await tm.apply_plan(plan, target)
+        self.assertEqual(errors, 0)
+        self.assertEqual(list(calls[0]["overwrites"]), [created_role])
+
+    async def test_channel_uses_existing_category_differing_only_in_case(self):
+        everyone = fake_everyone(100)
+        target_cat = fake_category(300, "lounge", [])
+        target = FakeObj(id=2, name="Target Guild", roles=[everyone],
+                         default_role=everyone, categories=[target_cat])
+        seen = {}
+
+        async def create_text_channel(**kwargs):
+            seen.update(kwargs)
+            return types.SimpleNamespace(id=700, name=kwargs["name"])
+
+        target.create_text_channel = create_text_channel
+        plan = [
+            {"action": "channel", "kind": "text", "name": "general", "category": "Lounge",
+             "topic": "", "slowmode": 0, "nsfw": False, "news": False, "overwrites": []},
+        ]
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            _, errors = await tm.apply_plan(plan, target)
+        self.assertEqual(errors, 0)
+        self.assertIs(seen["category"], target_cat)
+
+    async def test_overwrite_resolves_existing_role_differing_only_in_case(self):
+        everyone = fake_everyone(100)
+        mods = fake_role(110, "mods")
+        target = FakeObj(id=2, name="Target Guild", roles=[everyone, mods],
+                         default_role=everyone, categories=[])
+        seen = {}
+
+        async def create_category(**kwargs):
+            seen.update(kwargs)
+            return FakeObj(id=600, name=kwargs["name"])
+
+        target.create_category = create_category
+        plan = [
+            {"action": "category", "name": "Lounge",
+             "overwrites": [{"role": "Mods", "allow": ["manage_messages"], "deny": []}]},
+        ]
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            _, errors = await tm.apply_plan(plan, target)
+        self.assertEqual(errors, 0)
+        self.assertEqual(list(seen["overwrites"]), [mods])
+
+    def test_same_name_different_kind_is_not_treated_as_existing(self):
+        target_cat = fake_category(300, "Lounge", [])
+        target_voice = fake_channel(310, "general", discord.ChannelType.voice,
+                                    category=target_cat)
+        target = fake_guild(2, "Target Guild", [fake_everyone(100), fake_role(110, "Mods")],
+                            [target_cat], [target_cat, target_voice], fake_everyone(100))
+        plan, notes = tm.plan_guild(sample_template(), target)
+        # The template's text #general must still be planned even though a
+        # voice channel of the same name exists in the same category.
+        self.assertIn("general", [i["name"] for i in plan if i["action"] == "channel"])
+        self.assertNotIn("channel #general already exists", "\n".join(notes))
+
+
 class ExportTests(unittest.TestCase):
     def test_export_lists_what_was_created(self):
         template = fake_guild(1, "T", [], [], [], fake_everyone())
