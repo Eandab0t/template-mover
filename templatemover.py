@@ -89,15 +89,21 @@ def map_overwrites(overwrites, role_map):
     return entries, notes
 
 
+def channel_kind(ctype):
+    if ctype in (discord.ChannelType.text, discord.ChannelType.news):
+        return "text"
+    if ctype is discord.ChannelType.voice:
+        return "voice"
+    return None
+
+
 def plan_channel(channel, role_map, plan, notes, category_name, existing_channels):
-    if channel.type in (discord.ChannelType.text, discord.ChannelType.news):
-        kind = "text"
-    elif channel.type is discord.ChannelType.voice:
-        kind = "voice"
-    else:
+    kind = channel_kind(channel.type)
+    if kind is None:
         notes.append(f"skip {channel.type.name} channel '{channel.name}' (not supported)")
         return
-    key = (category_name.lower() if category_name else None, channel.name.lower())
+    # A text and a voice channel may share a name, so the kind is part of the key.
+    key = (category_name.lower() if category_name else None, channel.name.lower(), kind)
     if key in existing_channels:
         notes.append(f"channel #{channel.name} already exists in target - reusing it, left untouched")
         return
@@ -142,8 +148,9 @@ def plan_guild(template, target):
             role_map[role.id] = role.name
 
     target_cat_names = {c.name.lower() for c in target.categories}
-    existing_channels = {(c.category.name.lower() if c.category else None, c.name.lower())
-                         for c in target.channels}
+    existing_channels = {(c.category.name.lower() if c.category else None, c.name.lower(),
+                          channel_kind(c.type))
+                         for c in target.channels if channel_kind(c.type) is not None}
     for cat in template.categories:
         entries, cat_notes = map_overwrites(cat.overwrites, role_map)
         notes.extend(cat_notes)
@@ -221,11 +228,18 @@ def print_plan(plan, notes, template, target, apply_mode):
 
 # --- apply (the only code that touches the Discord API mutatively) ------------
 
-def resolve_overwrites(entries, target):
-    by_name = {r.name: r for r in target.roles}
+def resolve_overwrites(entries, target, created_roles=None):
+    # Planning reuses roles by name ignoring case, so resolution does too.
+    # Roles created in this run are not in the guild cache yet (discord.py only
+    # caches them when the gateway event arrives), so they are passed in.
+    by_name = {}
+    for r in target.roles:
+        by_name.setdefault(r.name.lower(), r)
+    for name, role in (created_roles or {}).items():
+        by_name[name.lower()] = role
     overwrites = {}
     for entry in entries:
-        role = by_name.get(entry["role"])
+        role = by_name.get(entry["role"].lower())
         if role is None:
             warn(f"could not resolve overwrite target '{entry['role']}' - skipped")
             continue
@@ -240,6 +254,7 @@ def resolve_overwrites(entries, target):
 
 async def apply_plan(plan, target):
     created = {"roles": [], "categories": [], "channels": []}
+    created_roles = {}
     errors = 0
     for item in plan:
         try:
@@ -249,17 +264,21 @@ async def apply_plan(plan, target):
                     colour=discord.Colour(int(item["color"].lstrip("#"), 16)) if item["color"] else discord.Colour.default(),
                     hoist=item["hoist"], mentionable=item["mentionable"],
                     permissions=discord.Permissions(item["permissions"]), reason=REASON)
+                created_roles[role.name.lower()] = role
                 created["roles"].append({"name": role.name, "id": role.id})
                 ok(f"created role {role.name} (id {role.id})")
             elif item["action"] == "category":
                 cat = await target.create_category(
-                    name=item["name"], overwrites=resolve_overwrites(item["overwrites"], target), reason=REASON)
+                    name=item["name"], overwrites=resolve_overwrites(item["overwrites"], target, created_roles), reason=REASON)
                 created["categories"].append({"name": cat.name, "id": cat.id})
                 ok(f"created category {cat.name} (id {cat.id})")
             else:
-                category = next((c for c in target.categories if c.name == item["category"]), None) \
+                category = next((c for c in target.categories
+                                 if c.name.lower() == item["category"].lower()), None) \
                     if item["category"] else None
-                overwrites = resolve_overwrites(item["overwrites"], target)
+                if item["category"] and category is None:
+                    warn(f"category '{item['category']}' not found - channel created without a category")
+                overwrites = resolve_overwrites(item["overwrites"], target, created_roles)
                 if item["kind"] == "text":
                     channel = await target.create_text_channel(
                         name=item["name"], category=category, topic=item["topic"] or None,
